@@ -1694,6 +1694,9 @@ fn run_wayland_thread(
         .insert_source(command_rx, move |event, _, state| {
             match event {
                 CalloopEvent::Msg(ThreadCommand::StartCapture(cb, mut settings)) => {
+                    // An in-place reconfigure of a live capture (encoder switch) keeps the damage
+                    // tracker warm; force an IDR below so a static screen still yields a first keyframe.
+                    let was_capturing = state.is_capturing;
                     if state.auto_gpu_selected && settings.encode_node_index < -1 {
                         if let Some(idx_str) = state.render_node_path.strip_prefix("/dev/dri/renderD") {
                             if let Ok(idx) = idx_str.parse::<i32>() {
@@ -2028,6 +2031,14 @@ fn run_wayland_thread(
                         *state.encode_stats.desc.lock().unwrap() =
                             encoder_desc(&settings, state.video_encoder.as_ref(), false, true);
                         log_stream_settings(&settings, 1, state.video_encoder.as_ref(), false);
+                    }
+                    // Force the keyframe on the now-active path (as RequestIdr does).
+                    if was_capturing {
+                        if state.encode_pool.is_some() {
+                            state.encode_controls.force_idr.store(true, Ordering::Relaxed);
+                        } else {
+                            state.pending_force_idr = true;
+                        }
                     }
                 }
                 CalloopEvent::Msg(ThreadCommand::StopCapture) => {
