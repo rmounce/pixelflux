@@ -489,8 +489,10 @@ impl H264EncoderWrapper {
 /// - **Encoder**: `h264_encoder` is the stripe's x264 instance, reused until its geometry or chroma
 ///   format changes.
 /// - **Paint-over / recovery**: `no_motion_frame_count` counts consecutive static frames,
-///   `paint_over_sent` guards against re-sending a high-quality repaint of a still region, and
-///   `h264_burst_frames_remaining` tracks a post-repaint or recovery streaming burst.
+///   `paint_over_sent` guards against re-sending a high-quality repaint of a still region,
+///   `h264_burst_frames_remaining` tracks a post-repaint or recovery streaming burst, and
+///   `last_idr_frame` records the frame counter at the last forced IDR so the scheduled keyframe
+///   heartbeat measures its interval from there (an on-demand IDR restarts the countdown).
 /// - **Content-hash damage** (only for sources without external damage, i.e. X11): `last_hash` is
 ///   the previous frame's content hash, `consecutive_changes` counts changed frames toward the
 ///   damage-block threshold, and `in_damage_block` / `damage_block_frames_remaining` /
@@ -501,6 +503,7 @@ pub struct StripeState {
     pub paint_over_sent: bool,
     pub h264_encoder: Option<H264EncoderWrapper>,
     pub h264_burst_frames_remaining: i32,
+    pub last_idr_frame: u16,
     pub y_buf: Vec<u8>,
     pub u_buf: Vec<u8>,
     pub v_buf: Vec<u8>,

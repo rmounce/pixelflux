@@ -30,22 +30,35 @@ pub struct HwFrameDecision {
 /// The default (`keyframe_interval_s <= 0`) is an infinite GOP with no scheduled IDRs. A positive
 /// interval buys a fixed ~N-second recovery cadence for consumers that cannot request one on demand.
 ///
+/// The interval is measured from the last forced IDR (`last_idr_frame`), whatever forced it — so
+/// an on-demand keyframe (client join / reset) restarts the countdown instead of a redundant
+/// scheduled IDR landing on a fixed phase right after it. Measuring the wrapping distance between
+/// the two counters also removes the phase drift the old `frame_counter % interval` scheme picked
+/// up every time the `u16` counter wrapped.
+///
 /// # Arguments
 ///
 /// * `settings` - Capture settings; reads `keyframe_interval_s` and `target_fps`.
 /// * `frame_counter` - Current frame number (wrapping `u16`).
+/// * `last_idr_frame` - Frame number of the last forced IDR (from [`StripeState`]).
 ///
 /// # Returns
 ///
-/// `true` if a periodic IDR should be forced on this frame.
-pub fn periodic_idr_due(settings: &RustCaptureSettings, frame_counter: u16) -> bool {
+/// `true` if a scheduled IDR should be forced on this frame.
+pub fn periodic_idr_due(
+    settings: &RustCaptureSettings,
+    frame_counter: u16,
+    last_idr_frame: u16,
+) -> bool {
     let secs = settings.keyframe_interval_s;
     if secs <= 0.0 {
         return false;
     }
     let safe_fps = settings.target_fps.max(1.0);
-    let interval = ((safe_fps * secs).round() as u64).max(1);
-    (frame_counter as u64).is_multiple_of(interval)
+    // The wrapping u16 distance saturates at 65535 frames (~18 min at 60fps), so clamp the
+    // interval to what the distance can express; longer configured intervals fire there.
+    let interval = ((safe_fps * secs).round() as u64).clamp(1, u16::MAX as u64);
+    u64::from(frame_counter.wrapping_sub(last_idr_frame)) >= interval
 }
 
 /// The send / quality / keyframe policy every full-frame H.264 encoder obeys.
@@ -73,6 +86,9 @@ pub fn periodic_idr_due(settings: &RustCaptureSettings, frame_counter: u16) -> b
 ///
 /// [`HwFrameDecision`] with `send` (whether to encode this frame), `force_idr` (force a
 /// keyframe), and `target_qp` (quality target for rate control).
+///
+/// Whenever the decision forces an IDR, `st.last_idr_frame` is stamped so the scheduled
+/// keyframe heartbeat (`keyframe_interval_s`) restarts its countdown from it.
 pub fn decide_hw_fullframe(
     st: &mut StripeState,
     settings: &RustCaptureSettings,
@@ -109,7 +125,8 @@ pub fn decide_hw_fullframe(
         send_frame = true;
     }
 
-    let recovery_idr = requested_idr || periodic_idr_due(settings, frame_counter);
+    let recovery_idr =
+        requested_idr || periodic_idr_due(settings, frame_counter, st.last_idr_frame);
 
     if is_dirty {
         send_frame = true;
@@ -141,6 +158,11 @@ pub fn decide_hw_fullframe(
             target_qp = paint_qp;
             st.h264_burst_frames_remaining = burst - 1;
         }
+    }
+
+    // Any forced IDR — on-demand or scheduled — restarts the scheduled-keyframe countdown.
+    if force_idr {
+        st.last_idr_frame = frame_counter;
     }
 
     HwFrameDecision { send: send_frame, force_idr, target_qp }
@@ -404,7 +426,16 @@ impl X11Pipeline {
             );
             let force_idr_all = requested
                 || (self.settings.output_mode == 1
-                    && periodic_idr_due(&self.settings, self.frame_counter));
+                    && periodic_idr_due(
+                        &self.settings,
+                        self.frame_counter,
+                        self.hw_state.last_idr_frame,
+                    ));
+            // The striped path keeps its heartbeat bookkeeping in `hw_state` (unused by the
+            // software encoders themselves): one pipeline-level countdown, not one per stripe.
+            if force_idr_all {
+                self.hw_state.last_idr_frame = self.frame_counter;
+            }
             encode_cpu(
                 &mut self.stripes,
                 argb,
@@ -560,15 +591,48 @@ mod tests {
     #[test]
     fn configured_interval_restores_scheduled_keyframes() {
         let mut s = settings();
-        s.keyframe_interval_s = 2.0;
-        assert!(periodic_idr_due(&s, 0));
-        assert!(!periodic_idr_due(&s, 1));
-        assert!(periodic_idr_due(&s, 120));
+        s.keyframe_interval_s = 2.0; // 120 frames at 60fps
+        assert!(!periodic_idr_due(&s, 0, 0));
+        assert!(!periodic_idr_due(&s, 119, 0));
+        assert!(periodic_idr_due(&s, 120, 0));
         let mut st = StripeState::default();
         let d = decide_hw_fullframe(&mut st, &s, 120, false, false, false);
         assert!(d.send && d.force_idr, "interval keyframe fires on a static screen");
+        assert_eq!(st.last_idr_frame, 120, "scheduled IDR restarts the countdown");
         s.keyframe_interval_s = 0.0;
-        assert!(!periodic_idr_due(&s, 0) && !periodic_idr_due(&s, 120));
+        assert!(!periodic_idr_due(&s, 0, 0) && !periodic_idr_due(&s, 120, 0));
+    }
+
+    /// An on-demand IDR restarts the scheduled-keyframe countdown: with a 120-frame interval
+    /// and a requested IDR at frame 100, the next scheduled keyframe is due at frame 220, not on
+    /// the old fixed phase at 120.
+    #[test]
+    fn on_demand_idr_restarts_scheduled_countdown() {
+        let mut s = settings();
+        s.keyframe_interval_s = 2.0; // 120 frames at 60fps
+        let mut st = StripeState::default();
+        let d = decide_hw_fullframe(&mut st, &s, 100, false, false, true);
+        assert!(d.send && d.force_idr);
+        assert_eq!(st.last_idr_frame, 100, "on-demand IDR restarts the countdown");
+        // Old fixed phase would fire here; the reset countdown must not.
+        st.h264_burst_frames_remaining = 0; // ignore the recovery burst for this check
+        let d = decide_hw_fullframe(&mut st, &s, 120, false, false, false);
+        assert!(!d.force_idr, "no redundant scheduled IDR right after an on-demand one");
+        st.h264_burst_frames_remaining = 0;
+        let d = decide_hw_fullframe(&mut st, &s, 219, false, false, false);
+        assert!(!d.force_idr, "countdown not yet elapsed");
+        let d = decide_hw_fullframe(&mut st, &s, 220, false, false, false);
+        assert!(d.send && d.force_idr, "scheduled IDR fires one full interval after the reset");
+    }
+
+    /// The wrapping-distance comparison keeps the cadence across the u16 frame-counter wrap
+    /// (the old `frame_counter % interval` scheme drifted phase at every wrap).
+    #[test]
+    fn scheduled_keyframes_survive_frame_counter_wrap() {
+        let mut s = settings();
+        s.keyframe_interval_s = 2.0; // 120 frames at 60fps
+        assert!(!periodic_idr_due(&s, 50, 65500), "86 frames since the last IDR");
+        assert!(periodic_idr_due(&s, 84, 65500), "120 frames since the last IDR, across the wrap");
     }
 
     /// After `paint_over_trigger_frames` idle frames, paint-over fires as a refining

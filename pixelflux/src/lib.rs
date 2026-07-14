@@ -1237,7 +1237,16 @@ fn wayland_encode_loop(pool: &WlFramePool, cfg: WlEncodeConfig) -> Option<GpuEnc
             }
             let force_idr_all = requested_idr
                 || (settings.output_mode == 1
-                    && crate::pipeline::periodic_idr_due(&settings, f.frame_id));
+                    && crate::pipeline::periodic_idr_due(
+                        &settings,
+                        f.frame_id,
+                        hw_state.last_idr_frame,
+                    ));
+            // The striped path keeps its heartbeat bookkeeping in `hw_state` (unused by the
+            // software encoders themselves): one pipeline-level countdown, not one per stripe.
+            if force_idr_all {
+                hw_state.last_idr_frame = f.frame_id;
+            }
             out = encoders::software::encode_cpu(
                 &mut stripes,
                 &f.buf,
