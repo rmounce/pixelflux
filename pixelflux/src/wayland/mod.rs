@@ -13,3 +13,5 @@
 pub mod frontend;
 /// Wayland cursor shape to PNG resolution.
 pub mod cursor;
+/// Opt-in GPU frame-content comparison gating the zero-copy encoder.
+pub mod content_gate;

@@ -265,6 +265,9 @@ pub struct AppState {
 
     pub gbm_device: Option<RawGbmDevice<File>>,
     pub offscreen_buffer: Option<(BufferObject<()>, Dmabuf)>,
+    /// Opt-in GPU compare of composited output vs previous frame: falsifies
+    /// client-claimed damage on the zero-copy path (see wayland::content_gate).
+    pub content_gate: crate::wayland::content_gate::GpuContentGate,
 
     pub is_capturing: bool,
     pub settings: RustCaptureSettings,

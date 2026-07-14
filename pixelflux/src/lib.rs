@@ -1630,6 +1630,7 @@ fn run_wayland_thread(
         pixman_renderer,
         gbm_device: gbm_device_raw,
         offscreen_buffer,
+        content_gate: wayland::content_gate::GpuContentGate::from_env(),
         is_capturing: false,
         settings: RustCaptureSettings {
             width,
@@ -1806,6 +1807,9 @@ fn run_wayland_thread(
                                 if let Some(off) = new_offscreen.take() {
                                     state.offscreen_buffer = Some(off);
                                 }
+                                // New/resized offscreen buffer: the gate's
+                                // previous-frame copy no longer corresponds.
+                                state.content_gate.invalidate();
                             }
                         }
 
@@ -2390,6 +2394,12 @@ fn run_wayland_thread(
 
                     println!("Res: {}x{} Mode: {} Stripes: {} EncFPS: {:.2} EncStripes/s: {:.2} Mem: {}MB SHM: {}MB{}",
                         state.settings.width, state.settings.height, mode_str, n_stripes, actual_fps, stripes_per_sec, rss_mb, shm_mb, throttle_warn);
+                    if state.content_gate.is_enabled() {
+                        println!(
+                            "[Wayland] content gate: {} compared, {} suppressed (lifetime)",
+                            state.content_gate.compared, state.content_gate.suppressed
+                        );
+                    }
                 }
                 state.last_log_time = now;
             }
@@ -2814,8 +2824,32 @@ fn run_wayland_thread(
                             }
                         } else {
                         let is_animated = state.overlay_state.is_animated();
-                        let had_damage = !damage_rects.is_empty()
+                        let mut had_damage = !damage_rects.is_empty()
                             || std::mem::take(&mut state.pending_hw_damage);
+                        // Claimed damage is client metadata, not proof of change: an
+                        // always-rendering client (immediate-mode GUI) reports damage
+                        // for visually identical frames every tick. The opt-in gate
+                        // compares the composited output against the previous frame
+                        // in VRAM and clears the flag when nothing actually changed,
+                        // so a still screen idles like the pixel-hashed CPU paths.
+                        // (Animated overlays re-render every tick with full-frame
+                        // damage and decide sends regardless — don't burn a compare.)
+                        if had_damage && !is_animated && state.content_gate.is_enabled() {
+                            if let (Some(renderer), Some((_, dmabuf))) = (
+                                state.gles_renderer.as_mut(),
+                                state.offscreen_buffer.as_ref(),
+                            ) {
+                                if state.content_gate.frame_unchanged(
+                                    renderer,
+                                    dmabuf,
+                                    width,
+                                    height,
+                                    &damage_rects,
+                                ) {
+                                    had_damage = false;
+                                }
+                            }
+                        }
                         let decision = crate::pipeline::decide_hw_fullframe(
                             &mut state.vaapi_state,
                             &state.settings,
